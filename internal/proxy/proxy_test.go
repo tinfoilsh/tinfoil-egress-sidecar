@@ -173,6 +173,9 @@ func TestHTTPSRequestReachesAServerBehindTheRelay(t *testing.T) {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, body)
 	}))
+	if err := server.Listener.Close(); err != nil {
+		t.Fatal(err)
+	}
 	server.Listener = relay.Listen(t, netip.AddrPortFrom(site, httpsPort))
 	server.StartTLS()
 	t.Cleanup(server.Close)
