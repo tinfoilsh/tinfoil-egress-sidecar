@@ -67,10 +67,49 @@ func TestFromEnvReadsTheListenAddressAndPorts(t *testing.T) {
 	}
 }
 
+func TestOverlappingDeploymentsUseSeparateIdentities(t *testing.T) {
+	env := complete()
+	env[GreenKeyVariable] = key(8)
+	env[GreenAddressesVariable] = "10.68.92.183/32, fc00:bbbb:bbbb:bb01::5:5cb6/128"
+	read := func(name string) string { return env[name] }
+	if _, err := FromEnv(read); err == nil {
+		t.Fatal("selected an identity without an explicit slot")
+	}
+	for _, tc := range []struct {
+		slot string
+		fill byte
+		ipv4 string
+		ipv6 string
+	}{
+		{"blue", 1, "10.68.92.182", "fc00:bbbb:bbbb:bb01::5:5cb5"},
+		{"green", 8, "10.68.92.183", "fc00:bbbb:bbbb:bb01::5:5cb6"},
+	} {
+		env[SlotVariable] = tc.slot
+		cfg, err := FromEnv(read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []netip.Addr{netip.MustParseAddr(tc.ipv4), netip.MustParseAddr(tc.ipv6)}
+		if cfg.Tunnel.PrivateKey != tunnel.Key(slices.Repeat([]byte{tc.fill}, tunnel.KeyBytes)) ||
+			!slices.Equal(cfg.Tunnel.Addresses, want) {
+			t.Errorf("%s did not use its own key and addresses", tc.slot)
+		}
+	}
+	for _, missing := range []string{GreenKeyVariable, GreenAddressesVariable} {
+		incomplete := maps.Clone(env)
+		incomplete[SlotVariable] = "green"
+		delete(incomplete, missing)
+		if _, err := FromEnv(func(name string) string { return incomplete[name] }); err == nil {
+			t.Errorf("green silently fell back to blue for %s", missing)
+		}
+	}
+}
+
 func TestFromEnvRefusesWhatATunnelCannotUse(t *testing.T) {
 	const secret = "not-a-key-but-still-secret"
 	for name, change := range map[string]map[string]string{
 		"no private key":            {PrivateKeyVariable: ""},
+		"unknown slot":              {SlotVariable: "standby"},
 		"a private key of no key":   {PrivateKeyVariable: secret},
 		"a short private key":       {PrivateKeyVariable: base64.StdEncoding.EncodeToString([]byte("short"))},
 		"no address":                {AddressesVariable: ""},

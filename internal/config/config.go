@@ -22,6 +22,13 @@ const (
 	PrivateKeyVariable = "WIREGUARD_PRIVATE_KEY"
 	AddressesVariable  = "WIREGUARD_ADDRESSES"
 	ResolversVariable  = "WIREGUARD_DNS"
+	// SlotVariable picks one key and its assigned addresses for the lifetime
+	// of this process. A relay change never changes the selected identity.
+	SlotVariable           = "WIREGUARD_SLOT"
+	GreenKeyVariable       = "WIREGUARD_PRIVATE_KEY_GREEN"
+	GreenAddressesVariable = "WIREGUARD_ADDRESSES_GREEN"
+	blueSlot               = "blue"
+	greenSlot              = "green"
 	// RelaysVariable lists the configuration's peers, each as its public
 	// key, an @, and its endpoint.
 	RelaysVariable = "WIREGUARD_RELAYS"
@@ -62,13 +69,25 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: at least one port is needed", PortsVariable)
 	}
 
-	key, err := tunnel.ParseKey(strings.TrimSpace(getenv(PrivateKeyVariable)))
+	keyName, addressName := PrivateKeyVariable, AddressesVariable
+	switch getenv(SlotVariable) {
+	case "":
+		if getenv(GreenKeyVariable) != "" || getenv(GreenAddressesVariable) != "" {
+			return Config{}, fmt.Errorf("%s: select blue or green when a second identity is configured", SlotVariable)
+		}
+	case blueSlot:
+	case greenSlot:
+		keyName, addressName = GreenKeyVariable, GreenAddressesVariable
+	default:
+		return Config{}, fmt.Errorf("%s: expected blue or green", SlotVariable)
+	}
+	key, err := tunnel.ParseKey(strings.TrimSpace(getenv(keyName)))
 	if err != nil {
-		return Config{}, fmt.Errorf("%s: %w", PrivateKeyVariable, err)
+		return Config{}, fmt.Errorf("%s: %w", keyName, err)
 	}
 	cfg.Tunnel.PrivateKey = key
 
-	if cfg.Tunnel.Addresses, err = addresses(getenv, AddressesVariable); err != nil {
+	if cfg.Tunnel.Addresses, err = addresses(getenv, addressName); err != nil {
 		return Config{}, err
 	}
 	if cfg.Tunnel.Resolvers, err = addresses(getenv, ResolversVariable); err != nil {
@@ -102,7 +121,7 @@ func addresses(getenv func(string) string, variable string) ([]netip.Addr, error
 		if err != nil {
 			prefix, err := netip.ParsePrefix(text)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %q is not an address", variable, text)
+				return nil, fmt.Errorf("%s: invalid address or prefix", variable)
 			}
 			addr = prefix.Addr()
 		}
