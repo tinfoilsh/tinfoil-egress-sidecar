@@ -58,6 +58,9 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		}
 		cfg.Ports = append(cfg.Ports, uint16(port))
 	}
+	if len(cfg.Ports) == 0 {
+		return Config{}, fmt.Errorf("%s: at least one port is needed", PortsVariable)
+	}
 
 	key, err := tunnel.ParseKey(strings.TrimSpace(getenv(PrivateKeyVariable)))
 	if err != nil {
@@ -95,10 +98,13 @@ func list(value string) []string {
 func addresses(getenv func(string) string, variable string) ([]netip.Addr, error) {
 	var addrs []netip.Addr
 	for _, text := range list(getenv(variable)) {
-		bare, _, _ := strings.Cut(text, "/")
-		addr, err := netip.ParseAddr(bare)
+		addr, err := netip.ParseAddr(text)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %q is not an address", variable, text)
+			prefix, err := netip.ParsePrefix(text)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %q is not an address", variable, text)
+			}
+			addr = prefix.Addr()
 		}
 		addrs = append(addrs, addr)
 	}
@@ -121,7 +127,7 @@ func parseRelay(text string) (tunnel.Relay, error) {
 		return tunnel.Relay{}, err
 	}
 	endpoint, err := netip.ParseAddrPort(endpointText)
-	if err != nil {
+	if err != nil || endpoint.Port() == 0 {
 		return tunnel.Relay{}, errors.New("a relay's endpoint is an address and a port")
 	}
 	return tunnel.Relay{PublicKey: key, Endpoint: endpoint}, nil
