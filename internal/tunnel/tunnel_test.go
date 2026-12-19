@@ -110,18 +110,18 @@ func TestConnectionsLeaveThroughTheRelay(t *testing.T) {
 
 func TestAnotherRelayTakesOverWhenOneStopsAnswering(t *testing.T) {
 	private, public := wgtest.NewKey(t)
-	relay := echoing(t, public)
-	// Two paths to the relay stand in for two relays: cutting one is, to
-	// the tunnel, a relay that stopped answering.
-	paths := []*wgtest.Detour{wgtest.NewDetour(t, relay.Endpoint), wgtest.NewDetour(t, relay.Endpoint)}
+	relays := []*wgtest.Relay{echoing(t, public), echoing(t, public)}
+	// The tunnel reaches each relay by a path the test can cut, which is,
+	// to the tunnel, a relay that stopped answering.
+	paths := []*wgtest.Detour{wgtest.NewDetour(t, relays[0].Endpoint), wgtest.NewDetour(t, relays[1].Endpoint)}
 
 	tunnel, err := open(Config{
 		PrivateKey: private,
 		Addresses:  []netip.Addr{clientAddr},
 		Resolvers:  []netip.Addr{resolver},
 		Relays: []Relay{
-			{PublicKey: relay.PublicKey, Endpoint: paths[0].Endpoint},
-			{PublicKey: relay.PublicKey, Endpoint: paths[1].Endpoint},
+			{PublicKey: relays[0].PublicKey, Endpoint: paths[0].Endpoint},
+			{PublicKey: relays[1].PublicKey, Endpoint: paths[1].Endpoint},
 		},
 	}, slog.New(slog.DiscardHandler), quick)
 	if err != nil {
@@ -129,8 +129,8 @@ func TestAnotherRelayTakesOverWhenOneStopsAnswering(t *testing.T) {
 	}
 	defer tunnel.Close()
 
-	// The test cuts whichever path carries a connection it holds, so that
-	// it does not matter which one the tunnel has settled on.
+	// The test cuts the path to whichever relay carries a connection it
+	// holds, so that it does not matter which one the tunnel has settled on.
 	var held net.Conn
 	var inUse, spare *wgtest.Detour
 	eventually(t, "a connection is open and its path known", func() bool {
