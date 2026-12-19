@@ -49,6 +49,10 @@ const (
 	probeFailures = 2
 )
 
+// errRelayChanged refuses a connection that finished opening after the
+// tunnel closed the ones that left from the same relay.
+var errRelayChanged = errors.New("the relay changed while the connection was opening")
+
 // Key is a WireGuard key, private or public.
 type Key [KeyBytes]byte
 
@@ -113,7 +117,10 @@ type Tunnel struct {
 
 	mu      sync.Mutex
 	current int
-	conns   map[*tracked]struct{}
+	// closures counts the times the tunnel closed its connections, which
+	// tells a connection that was opening meanwhile that it missed one.
+	closures int
+	conns    map[*tracked]struct{}
 }
 
 // Open starts a tunnel to the first relay. It returns before the relay
@@ -193,12 +200,20 @@ func (t *Tunnel) Lookup(ctx context.Context, host string) ([]netip.Addr, error) 
 // closed if another relay takes over, since its packets would then come from
 // an address the far end does not know.
 func (t *Tunnel) Dial(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+	t.mu.Lock()
+	closures := t.closures
+	t.mu.Unlock()
 	inner, err := t.net.DialContextTCPAddrPort(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 	c := &tracked{TCPConn: inner, tunnel: t}
 	t.mu.Lock()
+	if t.closures != closures {
+		t.mu.Unlock()
+		inner.Close()
+		return nil, errRelayChanged
+	}
 	t.conns[c] = struct{}{}
 	t.mu.Unlock()
 	return c, nil
@@ -212,6 +227,7 @@ func (t *Tunnel) Close() {
 	t.stop()
 	<-t.done
 	t.mu.Lock()
+	t.closures++
 	open := t.conns
 	t.conns = make(map[*tracked]struct{})
 	t.mu.Unlock()
@@ -271,6 +287,7 @@ func (t *Tunnel) rotate() {
 	t.mu.Lock()
 	t.current = (t.current + 1) % len(t.relays)
 	next := t.current
+	t.closures++
 	stale := t.conns
 	t.conns = make(map[*tracked]struct{})
 	err := t.device.IpcSet(peerSettings(t.relays[next]))
