@@ -24,6 +24,9 @@ const (
 	// request has no more than a line and a few headers.
 	headerTimeout  = 10 * time.Second
 	maxHeaderBytes = 8 << 10
+	// idleTimeout closes a connection kept open between requests. It does
+	// not bound a tunnel, which the proxy times on its own.
+	idleTimeout = time.Minute
 	// shutdownTimeout bounds how long requests still connecting hold up a
 	// stop.
 	shutdownTimeout = 5 * time.Second
@@ -51,6 +54,7 @@ func run() error {
 		Handler:           handler,
 		ReadHeaderTimeout: headerTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
+		IdleTimeout:       idleTimeout,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
