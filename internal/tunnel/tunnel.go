@@ -46,8 +46,8 @@ const (
 	// probeEvery, probeWait and probeFailures are how often the relay is
 	// probed, how long one probe waits, and how many in a row fail before
 	// the next relay takes over.
-	probeEvery    = 5 * time.Second
-	probeWait     = 3 * time.Second
+	probeEvery    = time.Second
+	probeWait     = 2 * time.Second
 	probeFailures = 2
 )
 
@@ -104,6 +104,8 @@ type timing struct {
 	failures int
 }
 
+var relayTiming = timing{every: probeEvery, wait: probeWait, failures: probeFailures}
+
 // Tunnel is a WireGuard tunnel held inside the process: it needs no network
 // device, and reaches its relay over an ordinary UDP socket.
 type Tunnel struct {
@@ -128,7 +130,7 @@ type Tunnel struct {
 // Open starts a tunnel to the first relay. It returns before the relay
 // answers; Ready reports when it has.
 func Open(cfg Config, log *slog.Logger) (*Tunnel, error) {
-	return open(cfg, log, timing{every: probeEvery, wait: probeWait, failures: probeFailures})
+	return open(cfg, log, relayTiming)
 }
 
 func open(cfg Config, log *slog.Logger, timing timing) (*Tunnel, error) {
@@ -256,22 +258,38 @@ func (c *tracked) Close() error {
 // next one when it stops answering.
 func (t *Tunnel) watch(ctx context.Context) {
 	defer close(t.done)
-	failures := 0
-	for {
-		if err := t.probe(); err == nil {
-			failures = 0
-			if !t.ready.Swap(true) {
-				t.log.Info("relay reachable", "relay", t.relay())
-			}
-		} else if failures++; failures >= t.timing.failures {
-			failures = 0
+	t.timing.monitor(ctx, t.probe, func(reachable bool) {
+		if !reachable {
 			t.ready.Store(false)
 			t.rotate()
+		} else if !t.ready.Swap(true) {
+			t.log.Info("relay reachable", "relay", t.relay())
+		}
+	})
+	t.ready.Store(false)
+}
+
+// A new relay gets its first probe immediately. A single missed answer
+// leaves existing connections alone.
+func (p timing) monitor(ctx context.Context, probe func() error, report func(bool)) {
+	failures := 0
+	for ctx.Err() == nil {
+		err := probe()
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			failures = 0
+			report(true)
+		} else if failures++; failures >= p.failures {
+			failures = 0
+			report(false)
+			continue
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(t.timing.every):
+		case <-time.After(p.every):
 		}
 	}
 }
@@ -307,8 +325,13 @@ func (t *Tunnel) rotate() {
 // probe asks each resolver in turn until one answers.
 func (t *Tunnel) probe() error {
 	var last error
-	for _, resolver := range t.resolvers {
-		if last = t.ask(resolver); last == nil {
+	deadline := time.Now().Add(t.timing.wait)
+	for i, resolver := range t.resolvers {
+		// Share one timeout across resolvers so a second resolver cannot
+		// double the time it takes to switch relays.
+		now := time.Now()
+		until := now.Add(deadline.Sub(now) / time.Duration(len(t.resolvers)-i))
+		if last = t.ask(resolver, until); last == nil {
 			return nil
 		}
 	}
@@ -316,13 +339,13 @@ func (t *Tunnel) probe() error {
 }
 
 // ask sends one DNS question through the relay and waits for its answer.
-func (t *Tunnel) ask(resolver netip.Addr) error {
+func (t *Tunnel) ask(resolver netip.Addr, deadline time.Time) error {
 	c, err := t.net.DialUDPAddrPort(netip.AddrPort{}, netip.AddrPortFrom(resolver, dnsPort))
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	if err := c.SetDeadline(time.Now().Add(t.timing.wait)); err != nil {
+	if err := c.SetDeadline(deadline); err != nil {
 		return err
 	}
 	id := uint16(rand.Uint32())
