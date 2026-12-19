@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tinfoilsh/tinfoil-egress-sidecar/internal/wgtest"
@@ -84,6 +86,45 @@ func eventually(t *testing.T, what string, done func() bool) {
 		}
 		time.Sleep(retry)
 	}
+}
+
+func TestFailoverIgnoresOneMissAndProbesTheBackupImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		type observation struct {
+			at        time.Duration
+			reachable bool
+		}
+		start := time.Now()
+		var got []observation
+		answers := []bool{true, false, true, false, false, true}
+		relayTiming.monitor(ctx, func() error {
+			if len(answers) == 0 {
+				t.Fatal("unexpected extra probe")
+			}
+			ok := answers[0]
+			answers = answers[1:]
+			if !ok {
+				// The fake clock advances to the failed probe's deadline.
+				<-time.After(relayTiming.wait)
+				return context.DeadlineExceeded
+			}
+			return nil
+		}, func(reachable bool) {
+			got = append(got, observation{time.Since(start), reachable})
+			if len(answers) == 0 {
+				cancel()
+			}
+		})
+		want := []observation{
+			{0, true}, {4 * time.Second, true},
+			{10 * time.Second, false}, {10 * time.Second, true},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("relay observations %v, want %v", got, want)
+		}
+	})
 }
 
 func TestConnectionsLeaveThroughTheRelay(t *testing.T) {
