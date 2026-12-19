@@ -11,9 +11,10 @@ The tunnel runs inside the sidecar's process: it needs no network device or priv
 | Variable | |
 |---|---|
 | `WIREGUARD_PRIVATE_KEY` | Secret: the `PrivateKey` of the WireGuard configuration the relays' operator issued |
-| `WIREGUARD_ADDRESSES` | Its `Address` values |
+| `WIREGUARD_ADDRESSES` | Its `Address` values. These can be public; storing them as a secret lets you rotate them with the key |
 | `WIREGUARD_SLOT` | Select `blue` for the original pair or `green` for the second. Required when a second pair is present |
-| `WIREGUARD_PRIVATE_KEY_GREEN`, `WIREGUARD_ADDRESSES_GREEN` | Optional second WireGuard identity for overlapping deployments. Store both pairs as secrets |
+| `WIREGUARD_PRIVATE_KEY_GREEN` | Secret: a second device's private key for overlapping deployments |
+| `WIREGUARD_ADDRESSES_GREEN` | That device's assigned addresses. Both slots need distinct keys and addresses |
 | `WIREGUARD_DNS` | Its `DNS` values, resolvers that are reached inside the tunnel |
 | `WIREGUARD_RELAYS` | Its peers, each written `PublicKey@Endpoint` with the endpoint as an address and a port. The first carries the traffic, and the next takes over when it stops answering |
 | `EGRESS_PORTS` | Destination ports the proxy reaches (default `443`) |

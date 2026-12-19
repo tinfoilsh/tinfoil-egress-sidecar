@@ -103,6 +103,18 @@ func TestOverlappingDeploymentsUseSeparateIdentities(t *testing.T) {
 			t.Errorf("green silently fell back to blue for %s", missing)
 		}
 	}
+	for name, duplicate := range map[string]map[string]string{
+		"key":  {GreenKeyVariable: env[PrivateKeyVariable]},
+		"IPv4": {GreenAddressesVariable: "10.68.92.182"},
+		"IPv6": {GreenAddressesVariable: "10.68.92.183, fc00:bbbb:bbbb:bb01::5:5cb5"},
+	} {
+		conflicting := maps.Clone(env)
+		maps.Copy(conflicting, duplicate)
+		conflicting[SlotVariable] = "blue"
+		if _, err := FromEnv(func(name string) string { return conflicting[name] }); err == nil {
+			t.Errorf("accepted overlapping %s in two slots", name)
+		}
+	}
 }
 
 func TestFromEnvRefusesWhatATunnelCannotUse(t *testing.T) {

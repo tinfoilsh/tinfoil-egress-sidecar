@@ -2,6 +2,7 @@
 package config
 
 import (
+	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -69,27 +70,12 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: at least one port is needed", PortsVariable)
 	}
 
-	keyName, addressName := PrivateKeyVariable, AddressesVariable
-	switch getenv(SlotVariable) {
-	case "":
-		if getenv(GreenKeyVariable) != "" || getenv(GreenAddressesVariable) != "" {
-			return Config{}, fmt.Errorf("%s: select blue or green when a second identity is configured", SlotVariable)
-		}
-	case blueSlot:
-	case greenSlot:
-		keyName, addressName = GreenKeyVariable, GreenAddressesVariable
-	default:
-		return Config{}, fmt.Errorf("%s: expected blue or green", SlotVariable)
-	}
-	key, err := tunnel.ParseKey(strings.TrimSpace(getenv(keyName)))
+	identity, err := selectIdentity(getenv)
 	if err != nil {
-		return Config{}, fmt.Errorf("%s: %w", keyName, err)
-	}
-	cfg.Tunnel.PrivateKey = key
-
-	if cfg.Tunnel.Addresses, err = addresses(getenv, addressName); err != nil {
 		return Config{}, err
 	}
+	cfg.Tunnel.PrivateKey, cfg.Tunnel.Addresses = identity.key, identity.addrs
+
 	if cfg.Tunnel.Resolvers, err = addresses(getenv, ResolversVariable); err != nil {
 		return Config{}, err
 	}
@@ -105,6 +91,68 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: at least one relay is needed", RelaysVariable)
 	}
 	return cfg, nil
+}
+
+type identity struct {
+	key   tunnel.Key
+	addrs []netip.Addr
+}
+
+func readIdentity(getenv func(string) string, keyName, addressName string) (identity, error) {
+	key, err := tunnel.ParseKey(strings.TrimSpace(getenv(keyName)))
+	if err != nil || key == (tunnel.Key{}) {
+		return identity{}, fmt.Errorf("%s: invalid WireGuard private key", keyName)
+	}
+	addrs, err := addresses(getenv, addressName)
+	if err != nil {
+		return identity{}, err
+	}
+	return identity{key, addrs}, nil
+}
+
+func selectIdentity(getenv func(string) string) (identity, error) {
+	blue, err := readIdentity(getenv, PrivateKeyVariable, AddressesVariable)
+	if err != nil {
+		return identity{}, err
+	}
+	slot := getenv(SlotVariable)
+	if slot != "" && slot != blueSlot && slot != greenSlot {
+		return identity{}, fmt.Errorf("%s: expected blue or green", SlotVariable)
+	}
+	if slot != greenSlot && getenv(GreenKeyVariable) == "" && getenv(GreenAddressesVariable) == "" {
+		return blue, nil
+	}
+	if slot == "" {
+		return identity{}, fmt.Errorf("%s: select blue or green when a second identity is configured", SlotVariable)
+	}
+	green, err := readIdentity(getenv, GreenKeyVariable, GreenAddressesVariable)
+	if err != nil {
+		return identity{}, err
+	}
+	// WireGuard identifies a peer by its public key. Different encodings
+	// of the private scalar can yield the same public key.
+	first, err := ecdh.X25519().NewPrivateKey(blue.key[:])
+	if err != nil {
+		return identity{}, err
+	}
+	second, err := ecdh.X25519().NewPrivateKey(green.key[:])
+	if err != nil {
+		return identity{}, err
+	}
+	if first.PublicKey().Equal(second.PublicKey()) {
+		return identity{}, errors.New("the two WireGuard slots must use distinct keys")
+	}
+	for _, a := range blue.addrs {
+		for _, b := range green.addrs {
+			if a.Unmap() == b.Unmap() {
+				return identity{}, errors.New("the two WireGuard slots must use distinct addresses")
+			}
+		}
+	}
+	if slot == greenSlot {
+		return green, nil
+	}
+	return blue, nil
 }
 
 // list splits a value at commas and white space.
