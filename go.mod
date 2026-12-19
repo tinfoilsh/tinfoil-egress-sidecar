@@ -3,6 +3,7 @@ module github.com/tinfoilsh/tinfoil-egress-sidecar
 go 1.27.5
 
 require (
+	code.dny.dev/ssrf v0.3.0
 	golang.org/x/net v0.64.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
