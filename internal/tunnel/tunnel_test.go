@@ -20,7 +20,7 @@ const (
 	// attempt how long for one try at something that may not yet, and
 	// retry how long between tries.
 	patience = 30 * time.Second
-	attempt  = time.Second
+	attempt  = probeWait
 	retry    = 20 * time.Millisecond
 )
 
@@ -35,17 +35,26 @@ var (
 )
 
 // echoing starts a relay whose service sends back what it is sent.
-func echoing(t *testing.T, client [KeyBytes]byte) *wgtest.Relay {
+func echoing(t *testing.T, client [KeyBytes]byte, address netip.Addr) *wgtest.Relay {
 	t.Helper()
-	relay := wgtest.Start(t, client, clientAddr, resolver, map[string]netip.Addr{serviceName: service})
-	relay.Serve(t, netip.AddrPortFrom(service, servicePort), func(conn net.Conn) { io.Copy(conn, conn) })
+	relay := wgtest.Start(t, client, clientAddr, resolver, map[string]netip.Addr{serviceName: address})
+	relay.Serve(t, netip.AddrPortFrom(address, servicePort), func(conn net.Conn) { io.Copy(conn, conn) })
 	return relay
 }
 
-func dial(t *Tunnel, within time.Duration) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), within)
+func dial(t *testing.T, tunnel *Tunnel, want netip.Addr) net.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
 	defer cancel()
-	return t.Dial(ctx, netip.AddrPortFrom(service, servicePort))
+	addrs, err := tunnel.Lookup(ctx, serviceName)
+	if err != nil || len(addrs) != 1 || addrs[0] != want {
+		t.Fatalf("Lookup(%q) = %v, %v; want %v from the current relay", serviceName, addrs, err, want)
+	}
+	conn, err := tunnel.Dial(ctx, netip.AddrPortFrom(addrs[0], servicePort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
 }
 
 // exchange sends the service a byte and waits for it to come back.
@@ -56,8 +65,14 @@ func exchange(conn net.Conn, within time.Duration) error {
 	if _, err := conn.Write([]byte{'x'}); err != nil {
 		return err
 	}
-	_, err := io.ReadFull(conn, make([]byte, 1))
-	return err
+	var reply [1]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return err
+	}
+	if reply[0] != 'x' {
+		return errors.New("the service did not echo the request")
+	}
+	return nil
 }
 
 func eventually(t *testing.T, what string, done func() bool) {
@@ -73,7 +88,7 @@ func eventually(t *testing.T, what string, done func() bool) {
 
 func TestConnectionsLeaveThroughTheRelay(t *testing.T) {
 	private, public := wgtest.NewKey(t)
-	relay := echoing(t, public)
+	relay := echoing(t, public, service)
 
 	tunnel, err := Open(Config{
 		PrivateKey: private,
@@ -89,19 +104,12 @@ func TestConnectionsLeaveThroughTheRelay(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
-	addrs, err := tunnel.Lookup(ctx, serviceName)
-	if err != nil || len(addrs) != 1 || addrs[0] != service {
-		t.Fatalf("Lookup(%q) = %v, %v; want the address only the relay's resolver knows", serviceName, addrs, err)
-	}
 	var missing *net.DNSError
 	if _, err := tunnel.Lookup(ctx, "missing.test"); !errors.As(err, &missing) || !missing.IsNotFound {
 		t.Fatalf("Lookup of a name the relay's resolver refuses = %v; want not found", err)
 	}
 
-	conn, err := dial(tunnel, patience)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := dial(t, tunnel, service)
 	defer conn.Close()
 	if err := exchange(conn, patience); err != nil {
 		t.Fatalf("the service behind the relay did not answer: %v", err)
@@ -110,7 +118,8 @@ func TestConnectionsLeaveThroughTheRelay(t *testing.T) {
 
 func TestAnotherRelayTakesOverWhenOneStopsAnswering(t *testing.T) {
 	private, public := wgtest.NewKey(t)
-	relays := []*wgtest.Relay{echoing(t, public), echoing(t, public)}
+	addresses := []netip.Addr{service, netip.MustParseAddr("203.0.113.11")}
+	relays := []*wgtest.Relay{echoing(t, public, addresses[0]), echoing(t, public, addresses[1])}
 	// The tunnel reaches each relay by a path the test can cut, which is,
 	// to the tunnel, a relay that stopped answering.
 	paths := []*wgtest.Detour{wgtest.NewDetour(t, relays[0].Endpoint), wgtest.NewDetour(t, relays[1].Endpoint)}
@@ -131,31 +140,15 @@ func TestAnotherRelayTakesOverWhenOneStopsAnswering(t *testing.T) {
 
 	// The test cuts the path to whichever relay carries a connection it
 	// holds, so that it does not matter which one the tunnel has settled on.
-	var held net.Conn
-	var inUse, spare *wgtest.Detour
-	eventually(t, "a connection is open and its path known", func() bool {
-		conn, err := dial(tunnel, attempt)
-		if err != nil {
-			return false
-		}
-		before := []int64{paths[0].Forwarded(), paths[1].Forwarded()}
-		if err := exchange(conn, attempt); err != nil {
-			conn.Close()
-			return false
-		}
-		first := paths[0].Forwarded() > before[0]
-		second := paths[1].Forwarded() > before[1]
-		if first == second {
-			conn.Close()
-			return false
-		}
-		held, inUse, spare = conn, paths[0], paths[1]
-		if second {
-			inUse, spare = paths[1], paths[0]
-		}
-		return true
-	})
+	eventually(t, "the first relay is ready", tunnel.Ready)
+	current := tunnel.relay()
+	next := (current + 1) % len(paths)
+	inUse, spare := paths[current], paths[next]
+	held := dial(t, tunnel, addresses[current])
 	defer held.Close()
+	if err := exchange(held, patience); err != nil {
+		t.Fatalf("before failover: %v", err)
+	}
 
 	inUse.Stop()
 
@@ -165,19 +158,18 @@ func TestAnotherRelayTakesOverWhenOneStopsAnswering(t *testing.T) {
 		t.Fatalf("reading a connection whose relay stopped answering = %v; want it closed", err)
 	}
 
-	carried := spare.Forwarded()
-	eventually(t, "connections leave through the other relay", func() bool {
-		conn, err := dial(tunnel, attempt)
-		if err != nil {
-			return false
-		}
-		defer conn.Close()
-		return exchange(conn, attempt) == nil
+	eventually(t, "the other relay is ready", func() bool {
+		return tunnel.Ready() && tunnel.relay() == next
 	})
+	carried := spare.Forwarded()
+	conn := dial(t, tunnel, addresses[next])
+	defer conn.Close()
+	if err := exchange(conn, patience); err != nil {
+		t.Fatalf("after failover: %v", err)
+	}
 	if spare.Forwarded() == carried {
 		t.Fatal("a connection was answered, but not through the relay that is left")
 	}
-	eventually(t, "the tunnel is ready again", tunnel.Ready)
 }
 
 func TestOpenNeedsAnAddressAResolverAndARelay(t *testing.T) {
