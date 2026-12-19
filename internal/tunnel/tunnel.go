@@ -27,7 +27,9 @@ import (
 const (
 	// KeyBytes is the length of a WireGuard key.
 	KeyBytes = 32
-	// mtu is the smallest IPv6 allows, which fits the path to any relay.
+	// mtu is the smallest IPv6 allows inside the tunnel. With WireGuard's
+	// 80 bytes around it, a packet still fits a path well short of the
+	// usual 1500.
 	mtu = 1280
 	// keepaliveSeconds is how often an idle tunnel sends a packet, so that
 	// address translation on the way to the relay keeps its state.
